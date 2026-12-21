@@ -1,6 +1,7 @@
 import os
 import json
 import subprocess
+import numpy as np
 from pathlib import Path
 import shlex 
 import numpy as np
@@ -26,10 +27,14 @@ It takes in a steering_config.json and then:
 class DataFlow:
     def __init__(self, json_path: str, env_script: str | None = None):
         self.json_path = Path(json_path)
-
         if not self.json_path.exists():
             raise FileNotFoundError(f"Configuration file not found: {self.json_path}")
 
+        # load config
+        with open(self.json_path, "r") as f:
+            self.config = json.load(f)
+
+        # extract fields
         #steering config
         with open(self.json_path, "r") as f:
             self.config = json.load(f)
@@ -38,6 +43,17 @@ class DataFlow:
         self.geometry_file = self.config["geometry_file"]
         self.revan_cfg = self.config["revan_output"]
         self.mimrec_cfg = self.config["mimrec_output"]
+        self.energy_cut = self.config.get("energy_cut", [10, 2000])
+        self.max_events = self.config.get("max_events", 100000)
+
+        # directory for this run
+        self.dir = self.json_path.parent
+
+        # output directory
+        self.output_dir = self.dir / "results"
+        self.output_dir.mkdir(exist_ok=True)
+
+    # --------------------------------------------------------------
 
         #telling where JSON lives
         self.dir = self.json_path.parent
@@ -83,6 +99,9 @@ class DataFlow:
         process.wait()
 
         if process.returncode != 0:
+            raise RuntimeError(f"Command failed: {' '.join(cmd)}")
+
+    # --------------------------------------------------------------
             raise RuntimeError(f"Command failed (code {process.returncode}): {printable}")
         #cosima Simulation
 
@@ -90,6 +109,7 @@ class DataFlow:
         print("\n==== Step 1: Simulation (cosima) ====")
         self.run_command(["cosima", self.cosima_file], cwd=self.dir)
 
+    # --------------------------------------------------------------
     #revan
 
     def run_reconstruction(self):
@@ -98,6 +118,15 @@ class DataFlow:
         base = os.path.splitext(self.cosima_file)[0]
         sim_file = base + ".inc1.id1.sim.gz"
 
+        self.run_command([
+            "revan",
+            "-c", self.revan_cfg,
+            "-g", self.geometry_file,
+            "-f", sim_file,
+            "-a", "-n"
+        ])
+
+    # --------------------------------------------------------------
         sim_path = self.dir / sim_file
         if not sim_path.exists():
             print(f"Warning: Missing simulation file: {sim_path}")
@@ -120,6 +149,7 @@ class DataFlow:
 
         base = os.path.splitext(self.cosima_file)[0]
         tra_file = base + ".inc1.id1.tra.gz"
+        output_spectrum = self.output_dir / "spectrum.C"
 
         tra_path = self.dir / tra_file
         if not tra_path.exists():
@@ -139,6 +169,23 @@ class DataFlow:
             cwd=self.dir
         )
 
+    # --------------------------------------------------------------
+
+    def extract_energy_list(self):
+        """
+        Reads spectrum.C and extracts energies, saving to {reference,test}_energy.txt
+        """
+
+        spectrum_file = self.output_dir / "spectrum.C"
+        if not spectrum_file.exists():
+            print(f"[DataFlow] No spectrum.C found at {spectrum_file}")
+            return
+
+        # choose file name
+        if "run_ref" in str(self.output_dir):
+            out_file = self.output_dir / "reference_energy.txt"
+        else:
+            out_file = self.output_dir / "test_energy.txt"
         return macro_out
 
     #Step 3.5: Extract energies + build histogram JSON (for Comparator)
@@ -298,6 +345,31 @@ class DataFlow:
                     func_name = line.split()[1].split("(")[0]
                     break
 
+                # Energy[i] = 215.0;
+                if "Energy" in line and "=" in line:
+                    try:
+                        energies.append(float(line.split("=")[1].replace(";", "").strip()))
+                        continue
+                    except:
+                        pass
+
+                # hEnergy->Fill(215.0);
+                if "Fill" in line:
+                    try:
+                        val = float(line.split("(")[1].split(")")[0])
+                        energies.append(val)
+                        continue
+                    except:
+                        pass
+
+                # push_back(215.0)
+                if "push_back" in line:
+                    try:
+                        val = float(line.split("(")[1].split(")")[0])
+                        energies.append(val)
+                        continue
+                    except:
+                        pass
         if func_name is None:
             raise RuntimeError(f"Could not find macro function name in: {macro_path}")
 
@@ -331,11 +403,51 @@ class DataFlow:
         print(f"[DataFlow] Spectrum PNG saved → {png_path}")
         return png_path
 
+        return energies
+
+    # --------------------------------------------------------------
+    # NEW: compute histogram (fixes bin mismatch problems)
+    # --------------------------------------------------------------
+
+    def save_histogram(self, energies):
+        """
+        Converts energy list into histogram + bins and saves them:
+        - energy_hist.npy
+        - energy_bins.npy
+        """
+
+        energies = np.array(energies, dtype=float)
+
+        hist, bins = np.histogram(energies, bins=100)
+
+        np.save(self.output_dir / "energy_hist.npy", hist)
+        np.save(self.output_dir / "energy_bins.npy", bins)
+
+        print(f"[DataFlow] Saved histogram + bins in {self.output_dir}")
+
+    # --------------------------------------------------------------
+
+    def organize_results(self):
+        base_prefix = os.path.splitext(os.path.basename(self.cosima_file))[0]
+        safe_ext = (".sim.gz", ".tra.gz", ".root", ".C", ".txt", ".dat")
+
+        for file in os.listdir('.'):
+            if file.startswith(base_prefix) and file.endswith(safe_ext):
+                os.rename(file, self.output_dir / file)
+
+    # --------------------------------------------------------------
     # Full pipeline
 
     def run_full_pipeline(self):
         self.run_simulation()
         self.run_reconstruction()
+        self.run_spectrum()
+        self.organize_results()
+
+        energies = self.extract_energy_list()
+
+        if energies:
+            self.save_histogram(energies)
         self.run_spectrum_macro()
 
         # Make energy_hist.json for Comparator
