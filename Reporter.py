@@ -1,3 +1,10 @@
+import os
+import json
+import smtplib
+import matplotlib.pyplot as plt
+from email.message import EmailMessage
+from pathlib import Path
+from reportlab.lib.pagesizes import letter
 from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Image, Table, TableStyle
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
@@ -5,6 +12,11 @@ from reportlab.lib import colors
 from pathlib import Path
 import json
 
+"""""
+This is the Reporter Class
+
+This is where we attatch all relevant data/graphs onto a PDF aptly named Validation_Report.pdf
+"""""
 
 class Reporter:
     def __init__(self, comparison_json: Path):
